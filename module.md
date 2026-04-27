@@ -9,6 +9,9 @@
 - [Environment Records](https://tc39.es/ecma262/#sec-environment-records)
 - [Declarative Environment Records](https://tc39.es/ecma262/#sec-declarative-environment-records)
 - [Module Environment Records](https://tc39.es/ecma262/#sec-module-environment-records)
+- [Module Source Objects (Source Phase Imports)](https://tc39.es/proposal-source-phase-imports/#sec-module-source-objects)
+- [%AbstractModuleSource% Constructor](https://tc39.es/proposal-source-phase-imports/#sec-abstract-module-source-constructor)
+- [HostGetModuleSourceModuleRecord](https://tc39.es/proposal-source-phase-imports/#sec-hostgetmodulesourcemodulerecord)
 
 ---
 
@@ -24,6 +27,7 @@ classDiagram
         [[Realm]] : Realm Record
         [[Environment]] : Module Environment Record | EMPTY
         [[Namespace]] : Object | EMPTY
+        [[ModuleSource]] : module source object | EMPTY
         [[HostDefined]] : anything
     }
 
@@ -119,9 +123,49 @@ classDiagram
     ModuleEnvironmentRecord --> GlobalEnvironmentRecord : [[OuterEnv]]
     GlobalEnvironmentRecord --> ObjectEnvironmentRecord : [[ObjectRecord]]
     GlobalEnvironmentRecord --> DeclarativeEnvironmentRecord : [[DeclarativeRecord]]
+
+    note for AbstractModuleSource "<a href=https://tc39.es/proposal-source-phase-imports/#sec-abstract-module-source-constructor>spec link</a>"
+    class AbstractModuleSource:::sourceproposal {
+        <<abstract>>
+      
+    }
+
+    class HostDefinedModuleSource:::sourceproposal {
+        <<host-defined>>
+        e.g. WebAssembly.Module
+    }
+
+    note for ModuleRequestRecord "<a href=https://tc39.es/proposal-source-phase-imports/#sec-modulerequest-records>spec link</a>"
+    class ModuleRequestRecord:::sourceproposal {
+        [[Specifier]] : String
+        [[Phase]] : source | evaluation
+    }
+
+    AbstractModuleSource <|-- HostDefinedModuleSource
+    ModuleRecord --> AbstractModuleSource : [[ModuleSource]]
+    CyclicModuleRecord --> ModuleRequestRecord : [[RequestedModules]]
+
+    classDef sourceproposal fill:#9f9
 ```
 
+## InitializeEnvironment and how we got there
 
-## Initialize Environment
+[SourceTextModuleRecordnitializeEnvironment(#InitializeEnvironment()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-source-text-module-record-initialize-environment)
 
-[SourceTextModuleRecord#InitializeEnvironment()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-source-text-module-record-initialize-environment)
+1. Host calls [ParseModule(sourceText, realm, hostDefined)](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-parsemodule) — parses the source text and returns a **Source Text Module Record** with `[[Status]]: NEW`, `[[Environment]]: EMPTY`
+2. Host calls [module.LoadRequestedModules()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-LoadRequestedModules) — begins recursive loading of the dependency graph
+   - Calls [InnerModuleLoading(state, module)](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-InnerModuleLoading) for each dependency
+   - For each `[[RequestedModules]]` entry, calls [HostLoadImportedModule()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-HostLoadImportedModule) which triggers the host to load and parse dependencies (calling ParseModule for each)
+   - Host completes loading via [FinishLoadingImportedModule()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-FinishLoadingImportedModule), which calls [ContinueModuleLoading()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-ContinueModuleLoading) to re-enter the graph traversal
+   - When all dependencies are loaded, `[[Status]]` transitions from `NEW` → `UNLINKED`
+3. Host calls [module.Link()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-modulelinking) — transitions `[[Status]]` from `UNLINKED` → `LINKING` → `LINKED`
+   - Calls [InnerModuleLinking(module, stack, 0)](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-InnerModuleLinking) which does a depth-first traversal
+   - For each dependency: recursively calls InnerModuleLinking
+   - **Step 10** of InnerModuleLinking: calls **module.InitializeEnvironment()** ← this is where it happens
+4. [SourceTextModuleRecord InitializeEnvironment()](https://tc39.es/ecma262/multipage/ecmascript-language-scripts-and-modules.html#sec-source-text-module-record-initialize-environment) is called
+   - Validates all indirect exports via ResolveExport()
+   - Creates a new **Module Environment Record** via [NewModuleEnvironment(realm.\[\[GlobalEnv\]\])](https://tc39.es/ecma262/multipage/executable-code-and-execution-contexts.html#sec-newmoduleenvironment) — this sets `[[OuterEnv]]` to the Global Environment Record
+   - Sets `module.[[Environment]]` to the new env
+   - Creates import bindings (indirect bindings via CreateImportBinding, or namespace bindings)
+   - Creates the module's execution context and stores it in `module.[[Context]]`
+   - Instantiates var and lexical declarations in the module environment
